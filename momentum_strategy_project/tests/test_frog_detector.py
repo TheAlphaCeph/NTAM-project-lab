@@ -20,19 +20,30 @@ def test_detector_initialization():
 
 def test_gradual_shift_detection():
     """Test detector identifies gradual shifts correctly."""
-    # Create synthetic gradual shift over a longer period
+    # Create synthetic data with high initial volatility, then very smooth gradual shift
+    np.random.seed(42)
     dates = pd.date_range('2020-01-01', periods=500, freq='D')
+
+    # First 300 days: noisy mean-reverting (high volatility)
+    noise_period = np.random.randn(300) * 0.15
+
+    # Last 200 days: very smooth gradual shift with minimal noise
+    # Use cumsum of small positive increments to ensure high monotonicity
+    smooth_increments = np.abs(np.random.randn(200)) * 0.001 + 0.002  # Mostly positive, small steps
+    gradual_shift = np.cumsum(smooth_increments)
+
     sentiment = pd.Series(
-        np.linspace(0, 0.4, 500),  # Gradual increase over longer period
+        np.concatenate([noise_period, gradual_shift]),
         index=dates
     )
 
     # Use shorter persistence for testing
-    detector = FrogInPanDetector(min_persistence=60)
+    detector = FrogInPanDetector(min_persistence=60, volatility_window=252)
     result = detector.detect_gradual_shifts(sentiment)
 
-    # Should detect gradual shift in later periods
-    assert result.sum() > 0
+    # Should detect gradual shift in later periods (after volatility window builds)
+    # Detection should occur in the smooth gradual shift period
+    assert result.iloc[350:].sum() > 0, "Should detect gradual shift in smooth period"
     assert len(result) == len(sentiment)
 
 
