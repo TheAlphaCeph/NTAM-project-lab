@@ -11,7 +11,7 @@ Date: 2025-11-03
 
 import numpy as np
 from stable_baselines3 import PPO, SAC, A2C
-from stable_baselines3.common.vec_env import DummyVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -26,9 +26,9 @@ class EnsembleAgent:
 
     def __init__(
         self,
-        env,
-        algorithms=['PPO', 'SAC', 'A2C'],
-        timesteps=50000,
+        make_env_fn,
+        algorithms=['PPO', 'SAC'],
+        timesteps=200000,
         verbose=0
     ):
         """
@@ -36,11 +36,11 @@ class EnsembleAgent:
 
         Parameters
         ----------
-        env : gym.Env
-            Training environment
+        make_env_fn : callable
+            Factory function that returns a fresh gym.Env instance
         algorithms : list of str
             List of algorithms to include in ensemble
-            Options: 'PPO', 'SAC', 'A2C', 'TD3'
+            Options: 'PPO', 'SAC', 'A2C'
         timesteps : int
             Training timesteps per algorithm
         verbose : int
@@ -51,6 +51,8 @@ class EnsembleAgent:
         self.weights = {}
         self.sharpes = {}
         self.verbose = verbose
+        self.make_env_fn = make_env_fn
+        self.vecnorm_envs = {}  # Store VecNormalize wrappers for save/load
 
         print(f"\n{'='*60}")
         print(f"ENSEMBLE AGENT - Training {len(algorithms)} algorithms")
@@ -60,15 +62,19 @@ class EnsembleAgent:
         for algo_name in algorithms:
             print(f"Training {algo_name}...")
 
+            vec_env = DummyVecEnv([make_env_fn])
+            vec_env = VecNormalize(vec_env, norm_obs=True, norm_reward=False, clip_obs=10.0)
+
             if algo_name == 'PPO':
                 model = PPO(
                     "MlpPolicy",
-                    env,
-                    learning_rate=3e-4,
-                    n_steps=2048,
+                    vec_env,
+                    learning_rate=1e-4,
+                    n_steps=4096,
                     batch_size=64,
                     n_epochs=10,
-                    gamma=0.99,
+                    gamma=0.999,
+                    ent_coef=0.005,
                     policy_kwargs=dict(net_arch=[256, 256]),
                     verbose=verbose
                 )
@@ -76,24 +82,24 @@ class EnsembleAgent:
             elif algo_name == 'SAC':
                 model = SAC(
                     "MlpPolicy",
-                    env,
-                    learning_rate=3e-4,
-                    buffer_size=100000,
+                    vec_env,
+                    learning_rate=1e-4,
+                    buffer_size=200000,
                     learning_starts=1000,
                     batch_size=256,
                     tau=0.005,
-                    gamma=0.99,
-                    ent_coef='auto',  # Automatic entropy tuning
+                    gamma=0.999,
+                    ent_coef='auto',
                     verbose=verbose
                 )
 
             elif algo_name == 'A2C':
                 model = A2C(
                     "MlpPolicy",
-                    env,
-                    learning_rate=3e-4,
+                    vec_env,
+                    learning_rate=1e-4,
                     n_steps=5,
-                    gamma=0.99,
+                    gamma=0.999,
                     policy_kwargs=dict(net_arch=[256, 256]),
                     verbose=verbose
                 )
@@ -104,11 +110,13 @@ class EnsembleAgent:
             # Train
             model.learn(total_timesteps=timesteps)
             self.models[algo_name] = model
+            self.vecnorm_envs[algo_name] = vec_env
 
-            print(f"  ✓ {algo_name} training complete\n")
+            print(f"  {algo_name} training complete\n")
 
-        # Evaluate and set weights
-        self._calculate_weights(env)
+        # Evaluate and set weights using a fresh env
+        eval_env = make_env_fn()
+        self._calculate_weights(eval_env)
 
     def _calculate_weights(self, env):
         """
@@ -218,13 +226,18 @@ class EnsembleAgent:
         return ensemble_action, None
 
     def save(self, path):
-        """Save all models in ensemble."""
+        """Save all models and VecNormalize stats in ensemble."""
         import os
         os.makedirs(path, exist_ok=True)
 
         for algo_name, model in self.models.items():
             model_path = os.path.join(path, f"{algo_name}.zip")
             model.save(model_path)
+
+            # Save VecNormalize stats if available
+            if algo_name in self.vecnorm_envs:
+                vecnorm_path = os.path.join(path, f"{algo_name}_vecnorm.pkl")
+                self.vecnorm_envs[algo_name].save(vecnorm_path)
 
         # Save weights
         import pickle
@@ -236,11 +249,11 @@ class EnsembleAgent:
                 'algorithms': self.algorithms
             }, f)
 
-        print(f"✓ Ensemble saved to {path}")
+        print(f"Ensemble saved to {path}")
 
     @classmethod
     def load(cls, path, env):
-        """Load ensemble from disk."""
+        """Load ensemble and VecNormalize stats from disk."""
         import os
         import pickle
 
@@ -255,34 +268,47 @@ class EnsembleAgent:
         instance.weights = data['weights']
         instance.sharpes = data['sharpes']
         instance.models = {}
+        instance.vecnorm_envs = {}
 
-        # Load models
+        # Load models and VecNormalize stats
         for algo_name in instance.algorithms:
             model_path = os.path.join(path, f"{algo_name}.zip")
+            vecnorm_path = os.path.join(path, f"{algo_name}_vecnorm.pkl")
+
+            # Load VecNormalize if available
+            if os.path.exists(vecnorm_path):
+                vec_env = DummyVecEnv([lambda: env]) if callable(env) else DummyVecEnv([lambda: env])
+                vec_env = VecNormalize.load(vecnorm_path, vec_env)
+                vec_env.training = False
+                vec_env.norm_reward = False
+                instance.vecnorm_envs[algo_name] = vec_env
+                load_env = vec_env
+            else:
+                load_env = env
 
             if algo_name == 'PPO':
-                model = PPO.load(model_path, env=env)
+                model = PPO.load(model_path, env=load_env)
             elif algo_name == 'SAC':
-                model = SAC.load(model_path, env=env)
+                model = SAC.load(model_path, env=load_env)
             elif algo_name == 'A2C':
-                model = A2C.load(model_path, env=env)
+                model = A2C.load(model_path, env=load_env)
 
             instance.models[algo_name] = model
 
-        print(f"✓ Ensemble loaded from {path}")
+        print(f"Ensemble loaded from {path}")
         return instance
 
 
-def compare_single_vs_ensemble(env_train, env_test, timesteps=50000):
+def compare_single_vs_ensemble(make_train_env_fn, make_test_env_fn, timesteps=200000):
     """
     Compare single PPO vs ensemble performance.
 
     Parameters
     ----------
-    env_train : gym.Env
-        Training environment
-    env_test : gym.Env
-        Test environment
+    make_train_env_fn : callable
+        Factory function for training environment
+    make_test_env_fn : callable
+        Factory function for test environment
     timesteps : int
         Training timesteps
 
@@ -297,32 +323,37 @@ def compare_single_vs_ensemble(env_train, env_test, timesteps=50000):
 
     # 1. Train single PPO
     print("Training single PPO agent...")
+    vec_env = DummyVecEnv([make_train_env_fn])
+    vec_env = VecNormalize(vec_env, norm_obs=True, norm_reward=False, clip_obs=10.0)
     single_ppo = PPO(
         "MlpPolicy",
-        env_train,
-        learning_rate=3e-4,
-        n_steps=2048,
+        vec_env,
+        learning_rate=1e-4,
+        n_steps=4096,
         batch_size=64,
+        gamma=0.999,
+        ent_coef=0.005,
         policy_kwargs=dict(net_arch=[256, 256]),
         verbose=0
     )
     single_ppo.learn(total_timesteps=timesteps)
-    print("✓ Single PPO complete\n")
+    print("Single PPO complete\n")
 
     # 2. Train ensemble
     ensemble = EnsembleAgent(
-        env_train,
-        algorithms=['PPO', 'SAC', 'A2C'],
-        timesteps=timesteps // 3,  # Same total timesteps
+        make_train_env_fn,
+        algorithms=['PPO', 'SAC'],
+        timesteps=timesteps // 2,
         verbose=0
     )
 
     # 3. Evaluate both on test set
-    def evaluate(agent, env, n_episodes=3):
+    def evaluate(agent, make_env_fn, n_episodes=3):
         """Evaluate agent on environment."""
         all_rewards = []
 
         for ep in range(n_episodes):
+            env = make_env_fn()
             obs, _ = env.reset()
             episode_rewards = []
             done = False
@@ -330,11 +361,7 @@ def compare_single_vs_ensemble(env_train, env_test, timesteps=50000):
             max_steps = 800
 
             while not done and step < max_steps:
-                if isinstance(agent, EnsembleAgent):
-                    action, _ = agent.predict(obs, deterministic=True)
-                else:
-                    action, _ = agent.predict(obs, deterministic=True)
-
+                action, _ = agent.predict(obs, deterministic=True)
                 obs, reward, done_flag, truncated, _ = env.step(action)
                 episode_rewards.append(reward)
                 done = done_flag or truncated
@@ -347,13 +374,14 @@ def compare_single_vs_ensemble(env_train, env_test, timesteps=50000):
         return sharpe, rewards
 
     print("\nEvaluating on test set...")
-    single_sharpe, single_rewards = evaluate(single_ppo, env_test)
-    ensemble_sharpe, ensemble_rewards = evaluate(ensemble, env_test)
+    single_sharpe, single_rewards = evaluate(single_ppo, make_test_env_fn)
+    ensemble_sharpe, ensemble_rewards = evaluate(ensemble, make_test_env_fn)
 
     print(f"\nRESULTS:")
     print(f"  Single PPO:  Sharpe = {single_sharpe:+.2f}")
     print(f"  Ensemble:    Sharpe = {ensemble_sharpe:+.2f}")
-    print(f"  Improvement: {((ensemble_sharpe / single_sharpe - 1) * 100):+.1f}%")
+    if single_sharpe != 0:
+        print(f"  Improvement: {((ensemble_sharpe / single_sharpe - 1) * 100):+.1f}%")
 
     return {
         'single_sharpe': single_sharpe,

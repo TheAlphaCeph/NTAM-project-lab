@@ -87,8 +87,8 @@ def analyze_run(run_label, backtest_res, output_dir="./results"):
     trade_history = backtest_res['trade_history']
     equity_curve = backtest_res['equity_curve']
     dates = backtest_res['dates']
-    eq_per_pair = backtest_res['equity_curve_per_pair']
-    dates_per_pair = backtest_res['dates_per_pair']
+    eq_per_pair = backtest_res.get('equity_curve_per_pair', {})
+    dates_per_pair = backtest_res.get('dates_per_pair', {})
 
     # Save trade history
     save_trade_history(trade_history, run_label, output_dir=output_dir)
@@ -124,6 +124,8 @@ def analyze_run(run_label, backtest_res, output_dir="./results"):
 
         # now each pair
         for pair, eq_list in eq_per_pair.items():
+            if pair not in dates_per_pair or len(eq_list) == 0:
+                continue
             pair_dates = dates_per_pair[pair]
             df_daily_pair = daily_analysis(pair_dates, eq_list)
             if len(df_daily_pair) > 0:
@@ -168,7 +170,7 @@ def analyze_run(run_label, backtest_res, output_dir="./results"):
         'portfolio_metrics': metrics_port,
         'trades_count': backtest_res['trades_count'],
         'final_value': backtest_res['final_value'],
-        'time_in_market_steps': backtest_res['time_in_market_steps'],
+        'time_in_market_steps': backtest_res.get('time_in_market_steps', 0),
         'total_steps': backtest_res['total_steps']
     }
     return final_dict
